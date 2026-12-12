@@ -3,11 +3,28 @@ from contextlib import contextmanager
 import os
 from pathlib import Path
 import sqlite3
+import threading
 
 from runtime.errors import BusinessError
 
 BASE = Path(__file__).resolve().parents[1]
 DOMAIN = BASE / "domain"
+
+# One idle WAL-joined connection per database, so command connections are
+# never the last one and never pay checkpoint-on-close inside a command.
+_ANCHORS = {}
+_ANCHOR_LOCK = threading.Lock()
+
+
+def anchor(path):
+    with _ANCHOR_LOCK:
+        key = str(path)
+        if key not in _ANCHORS:
+            conn = sqlite3.connect(path, timeout=8)
+            conn.execute("PRAGMA busy_timeout=8000")
+            conn.execute("SELECT count(*) FROM sqlite_master").fetchall()
+            _ANCHORS[key] = conn
+    return _ANCHORS[key]
 
 
 def location():
@@ -64,7 +81,12 @@ def connect(path=None):
         conn.execute("PRAGMA busy_timeout=8000")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA journal_mode=WAL")
+        # WAL stays consistent with NORMAL; commits skip the full fsync so
+        # command latency does not depend on the filesystem's sync speed.
+        conn.execute("PRAGMA synchronous=NORMAL")
         initialize(conn)
+        if str(path) != ":memory:":
+            anchor(path.resolve())
     except BaseException:
         conn.close()
         raise
